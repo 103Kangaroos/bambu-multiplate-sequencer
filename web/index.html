@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bambu Multi-Plate Sequencer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/web/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Multi-Plate Sequencer</h1>
+    <span class="sub">start G-code once · pause between plates · end G-code once</span>
+  </div>
+  <div class="totals" id="totals">Add Bambu Studio 3MF files to start</div>
+  <div class="head-actions">
+    <label class="btn" for="file-input">＋ Add 3MF files</label>
+    <input type="file" id="file-input" accept=".3mf" multiple hidden>
+    <button class="btn primary" id="build-btn" disabled>Build print file</button>
+  </div>
+</header>
+
+<main>
+  <section class="queue">
+    <div class="files" id="files"></div>
+    <div id="queue"></div>
+    <div class="drop" id="drop">
+      <div class="drop-title">Drop .gcode.3mf or project .3mf files here</div>
+      <div class="drop-sub">Sliced files are used as they are. Project files are sliced with Bambu Studio first (all plates).</div>
+      <form class="pathform" id="path-form">
+        <input id="path-input" placeholder="…or paste a file path, e.g. C:\Users\you\Downloads\part.gcode.3mf">
+        <button class="btn small" type="submit">Add</button>
+      </form>
+    </div>
+  </section>
+
+  <aside class="side">
+    <div class="panel" id="preview-panel">
+      <div class="panel-head">
+        <h2 id="pv-title">Preview</h2>
+        <span class="muted" id="pv-sub"></span>
+      </div>
+      <div id="pv-body" class="pv-empty">Select a plate to see where its parts, purge lines and park position are.</div>
+    </div>
+
+    <div class="panel" id="messages"></div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Output</h2></div>
+      <div class="grid">
+        <label>File name</label><input id="out-name" placeholder="multiplate">
+        <label>Folder</label><input id="out-dir">
+        <label></label><label class="check"><input type="checkbox" id="plain" checked> also write a plain .gcode (SD card)</label>
+      </div>
+      <div id="built"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Pauses &amp; motion</h2><span class="muted">saved automatically</span></div>
+      <div class="note">On a <b>Pause</b> the printer parks the head and switches the nozzle heater off by itself;
+        it is heated back to print temperature and purged before printing continues. Standby temperatures
+        apply to <b>timed waits</b>.</div>
+      <div class="grid" id="opts">
+        <label>Park X / Y</label>
+        <div class="pair"><input data-o="park_x" placeholder="auto"><input data-o="park_y" placeholder="auto"></div>
+        <label>Plate pause: lift Z by</label><div class="unit"><input data-o="plate_lift"><span>mm</span></div>
+        <label>Object gap: lift Z by</label><div class="unit"><input data-o="object_lift"><span>mm</span></div>
+        <label>Retract</label><div class="unit"><input data-o="retract" placeholder="profile"><span>mm</span></div>
+        <label>Plate wait: nozzle at</label><div class="unit"><input data-o="nozzle_standby"><span>°C (0 = keep)</span></div>
+        <label>Object wait: nozzle at</label><div class="unit"><input data-o="object_standby"><span>°C (0 = keep)</span></div>
+        <label>Purge line</label><label class="check"><input type="checkbox" data-o="purge"> before continuing after every pause</label>
+        <label>Move each new purge line</label><div class="unit"><input data-o="purge_shift"><span>mm further into the bed</span></div>
+        <label>Default wait</label><div class="unit"><input id="default-wait"><span>s for new timed waits</span></div>
+      </div>
+      <details>
+        <summary>Pause G-code templates</summary>
+        <p class="muted">Placeholders: {x} {y} {z} {lift_z} {park_x} {park_y} {retract} {wait} {standby} {reheat}
+          {park} {return} {purge} {prime} {bed_temp} {nozzle_temp} {extra} {plate_no} {next_no} {plate_name}
+          {next_name} {obj_from} {obj_to}</p>
+        <label class="tl">Between plates</label><textarea data-o="plate_gap_template" rows="12"></textarea>
+        <label class="tl">Between objects (by-object plates)</label><textarea data-o="object_gap_template" rows="9"></textarea>
+        <label class="tl">Purge line (blank = copy the nozzle load line from the start G-code)</label>
+        <textarea data-o="purge_gcode" rows="5"></textarea>
+        <button class="btn small" id="reset-tpl">Reset templates to defaults</button>
+      </details>
+    </div>
+  </aside>
+</main>
+
+<div class="busy" id="busy" hidden><div class="spinner"></div><div id="busy-text">Working…</div></div>
+
+<script>window.TOKEN = "__TOKEN__";</script>
+<script src="/web/app.js"></script>
+</body>
+</html>
