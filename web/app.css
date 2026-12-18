@@ -82,6 +82,10 @@ textarea { width: 100%; font: 12px/1.35 Consolas, monospace; border: 1px solid v
 .tl { display: block; font-weight: 600; font-size: 12px; margin: 8px 0 3px; }
 .note { background: #f6f7f9; border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #444; margin-bottom: 10px; }
 
+.filrow { margin-bottom: 10px; }
+.filrow select { width: 100%; font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; margin-top: 4px; }
+#filament-panel .note { margin-bottom: 0; }
+
 #messages:empty { display: none; }
 .msg { padding: 8px 10px; border-radius: 8px; margin-bottom: 6px; font-size: 13px; }
 .msg.err { background: #fdecef; color: var(--err); }

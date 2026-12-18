@@ -46,6 +46,11 @@ py multiplate.py --help
   whatever temperature was set before it. Standby temperatures therefore only apply to *timed waits*;
   after a pause the job reheats and purges before printing.
 - Plates are checked for collisions between the purge line and the parts already on the bed.
+- **Send the `.gcode.3mf`, not the `.gcode`.** The plain `.gcode` has no filament list, so Bambu Studio shows 0 g and
+  refuses to send it ("Not all filaments used in slicing are mapped to the printer"). It is for the SD card only.
+- **Filament profile.** If Bambu Studio says the filament is not compatible, pick the profile that matches the loaded
+  spool (UI: *Filament profile*, command line: `--filament "PROFILE"`). It only changes which filament the file asks
+  for; temperature and flow stay as sliced.
 - Templates for the between-plate and between-object G-code are editable in the UI.
 
 ## Disclaimer

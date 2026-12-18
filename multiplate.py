@@ -37,6 +37,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import multiplate_filaments as mf
+
 # --------------------------------------------------------------------------
 # G-code markers written by Bambu Studio (verified on BambuStudio 02.09)
 # --------------------------------------------------------------------------
@@ -666,6 +668,7 @@ class Job:
     plate_gaps: list[Gap]                      # len(plates) - 1
     object_gaps: dict[tuple[int, int], Gap]    # (plate position, boundary number) -> Gap
     options: Options = field(default_factory=Options)
+    filaments: dict[int, mf.Filament] = field(default_factory=dict)   # slot (1, 2 ...) -> profile to label it with
 
 
 @dataclass
@@ -693,6 +696,13 @@ def _first_m73_r(lines: list[str], a: int, b: int) -> int:
     return 0
 
 
+def pick_filament(name: str, plate: Plate) -> mf.Filament:
+    f = mf.find(name, plate.config)
+    if f is None:
+        raise MergeError(f"Filament profile '{name}' was not found in Bambu Studio for {plate.printer_model}.")
+    return f
+
+
 def validate(plates: list[Plate]) -> list[str]:
     if not plates:
         raise MergeError("No plates selected.")
@@ -711,11 +721,29 @@ def validate(plates: list[Plate]) -> list[str]:
     return warnings
 
 
+def filament_warnings(job: Job) -> list[str]:
+    """Say what a chosen filament profile does not change: the sliced temperature and flow."""
+    out = []
+    for slot, f in job.filaments.items():
+        diffs = []
+        for key, want, what, unit in (("nozzle_temperature", f.nozzle_temp, "nozzle", "\u00b0C"),
+                                      ("filament_flow_ratio", f.flow, "flow ratio", "")):
+            got = sorted({v for p in job.plates if any(x.get("id") == str(slot) for x in p.filaments)
+                          and (v := mf.sliced_value(p.config, key, slot)) is not None})
+            if want is not None and any(abs(v - want) > 1e-6 for v in got):
+                diffs.append(f"{what} {' / '.join(f'{v:g}' for v in got)}{unit} (profile: {want:g}{unit})")
+        if diffs:
+            out.append(f"Filament {slot} is labelled '{f.name}', but the plates still print as they were sliced: "
+                       f"{', '.join(diffs)}. To print with the profile's own settings, choose it in Bambu Studio and "
+                       f"slice again.")
+    return out
+
+
 def build(job: Job, log=log_default) -> BuildResult:
     plates, opts = job.plates, job.options
     if len(job.plate_gaps) != len(plates) - 1:
         raise MergeError("Internal: plate gap count does not match plates.")
-    warnings = validate(plates)
+    warnings = validate(plates) + filament_warnings(job)
     n = len(plates)
     p0 = plates[0]
 
@@ -972,7 +1000,7 @@ def build(job: Job, log=log_default) -> BuildResult:
 
     # anything after EXECUTABLE_BLOCK_END in the first plate (normally nothing)
     out.extend(p0.lines[p0.exec_end + 1:])
-    return BuildResult("\n".join(out), pauses, waits, total_r, warnings, summary, marks)
+    return BuildResult(mf.relabel_gcode("\n".join(out), job.filaments) if job.filaments else "\n".join(out), pauses, waits, total_r, warnings, summary, marks)
 
 
 # --------------------------------------------------------------------------
@@ -1003,6 +1031,13 @@ def _merge_slice_info(job: Job, res: BuildResult, base_root: ET.Element) -> byte
     set_md("prediction", int(pred))
     set_md("weight", f"{sum(p.weight for p in job.plates):.2f}")
     set_md("pause_count", res.pauses)
+    if not _md(plate, "printer_model_id"):     # Bambu Studio's command line leaves it empty
+        model_id = mf.printer_model_id(p0.printer_model)
+        if model_id:
+            set_md("printer_model_id", model_id)
+        else:
+            res.warnings.append(f"The printer id of '{p0.printer_model}' was not found, so Bambu Studio may refuse to "
+                                f"send this file. Slice in Bambu Studio and use File > Export > Export all sliced file.")
 
     insert_at = len(plate.findall("metadata"))
     seen: dict[str, str] = {}
@@ -1044,16 +1079,65 @@ def _merge_slice_info(job: Job, res: BuildResult, base_root: ET.Element) -> byte
                         a[k] = f"{float(a.get(k, 0)) + float(f.get(k, 0)):.2f}"
                     except ValueError:
                         pass
-                if (a.get("type"), a.get("color")) != (f.get("type"), f.get("color")):
+                if int(fid) not in job.filaments and (a.get("type"), a.get("color")) != (f.get("type"), f.get("color")):
                     res.warnings.append(f"Filament slot {fid} is {a.get('type')} {a.get('color')} in one plate but "
                                         f"{f.get('type')} {f.get('color')} in {p.label}. Only one can be loaded.")
             else:
                 fil[fid] = dict(f)
+    for slot, f in job.filaments.items():
+        if str(slot) in fil:
+            mf.relabel_slice_info(fil[str(slot)], f)
     for k, el in enumerate(objs + [ET.Element("filament", **f) for f in fil.values()]):
         plate.insert(insert_at + k, el)
     root.append(plate)
     ET.indent(root, "  ")
     return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+
+
+def _sliced_file_parts(zin: zipfile.ZipFile, index: int) -> dict[str, bytes]:
+    """The 3MF parts that describe the plates, in the form of Bambu Studio's own "Export plate sliced file".
+
+    The source may hold several plates, and a project sliced from the command line also holds the 3D models. Left in,
+    Bambu Studio opens the result as an editable project with a plate that has no G-code: it then shows 0 g of filament
+    and refuses to send the job ("Not all filaments used in slicing are mapped to the printer").
+    """
+    names = set(zin.namelist())
+    parts = {}
+    n = "3D/3dmodel.model"
+    if n in names:
+        t = zin.read(n).decode("utf-8")
+        t = re.sub(r"<resources>.*?</resources>", "<resources>\n </resources>", t, flags=re.S)
+        t = re.sub(r"<build\b[^>]*?(?:/>|>.*?</build>)", "<build/>", t, flags=re.S)
+        parts[n] = re.sub(r"(/Metadata/plate_)\d+", r"\g<1>1", t).encode("utf-8")
+
+    n = "Metadata/model_settings.config"
+    if n in names:
+        src = next((pl for pl in ET.fromstring(zin.read(n)).findall("plate") if _md(pl, "plater_id") == str(index)), None)
+        root = ET.Element("config")
+        plate = ET.SubElement(root, "plate")
+        files = {"gcode_file": "plate_1.gcode", "thumbnail_file": "plate_1.png",
+                 "thumbnail_no_light_file": "plate_no_light_1.png", "top_file": "top_1.png",
+                 "pick_file": "pick_1.png", "pattern_bbox_file": "plate_1.json"}
+        ET.SubElement(plate, "metadata", key="plater_id", value="1")
+        for m in (src.findall("metadata") if src is not None else []):
+            if m.get("key") not in files and m.get("key") != "plater_id":
+                ET.SubElement(plate, "metadata", dict(m.attrib))
+        for k, v in files.items():
+            ET.SubElement(plate, "metadata", key=k, value="Metadata/" + v)
+        ET.indent(root, "  ")
+        parts[n] = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+
+    parts["Metadata/_rels/model_settings.config.rels"] = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+        b' <Relationship Target="/Metadata/plate_1.gcode" Id="rel-1" '
+        b'Type="http://schemas.bambulab.com/package/2021/gcode"/>\n</Relationships>')
+
+    n = "Metadata/filament_sequence.json"
+    if n in names:
+        seq = json.loads(zin.read(n)).get(f"plate_{index}")
+        parts[n] = json.dumps({"plate_1": seq} if seq is not None else {}, separators=(",", ":")).encode()
+    return parts
 
 
 def write_outputs(job: Job, res: BuildResult, out_3mf: str | Path, write_plain_gcode: bool = True,
@@ -1072,19 +1156,29 @@ def write_outputs(job: Job, res: BuildResult, out_3mf: str | Path, write_plain_g
         replace = {"Metadata/plate_1.gcode": gbytes,
                    "Metadata/plate_1.gcode.md5": hashlib.md5(gbytes).hexdigest().upper().encode(),
                    "Metadata/slice_info.config": _merge_slice_info(job, res, base_si)}
+        replace.update(_sliced_file_parts(zin, p0.index))
         if p0.plate_json is not None:
             replace["Metadata/plate_1.json"] = p0.plate_json
         for kind, data in p0.images.items():
             replace["Metadata/" + kind.format(n=1)] = data
+        ps = "Metadata/project_settings.config"
+        if job.filaments and ps in zin.namelist():
+            replace[ps] = mf.relabel_project(zin.read(ps), job.filaments)
         for item in zin.infolist():
             nm = item.filename
             if nm in replace:
                 continue
             if re.fullmatch(r"Metadata/plate_\d+\.(gcode|gcode\.md5|json)", nm):
                 continue  # other plates' G-code is now inside plate 1
+            if re.fullmatch(r"Metadata/(plate|plate_no_light|top|pick)_\d+(_small)?\.png", nm):
+                continue  # pictures of other plates (the first plate's are in replace)
+            if nm.startswith(("3D/Objects/", "3D/_rels/")):
+                continue  # 3D models: a sliced file has none
             zout.writestr(item, zin.read(nm))
-        for nm, data in replace.items():
-            zout.writestr(nm, data)
+        # Bambu Studio reads the parts in file order and drops the filament list when it comes before the plates
+        last = "Metadata/slice_info.config"
+        for nm in [n for n in replace if n != last] + [last]:
+            zout.writestr(nm, replace[nm])
     os.replace(tmp, out_3mf)
     written.append(out_3mf)
     if write_plain_gcode:
@@ -1129,6 +1223,8 @@ def main(argv=None):
     ap.add_argument("--object-standby", type=int, default=0, help="nozzle temp during object pauses (0 = keep)")
     ap.add_argument("--no-purge", action="store_true", help="no purge line before continuing after a pause")
     ap.add_argument("--purge-shift", type=float, default=2.5, help="move each new purge line this far (mm)")
+    ap.add_argument("--filament", action="append", default=[], metavar="[SLOT=]PROFILE",
+                    help="label a filament slot with this Bambu Studio profile (default slot 1; repeatable)")
     ap.add_argument("--no-gcode", action="store_true", help="do not write the plain .gcode")
     a = ap.parse_args(argv)
 
@@ -1152,6 +1248,9 @@ def main(argv=None):
         pg, og = _parse_gap(a.plate_gap), _parse_gap(a.object_gap)
         job = Job(plates, [copy.copy(pg) for _ in plates[1:]],
                   {(i, k): copy.copy(og) for i, p in enumerate(plates) for k in range(len(p.boundaries))}, opts)
+        for spec in a.filament:
+            m = re.fullmatch(r"(?:(\d+)=)?(.+)", spec)
+            job.filaments[int(m.group(1) or 1)] = pick_filament(m.group(2), plates[0])
         res = build(job)
         first = Path(a.inputs[0])
         stem = first.name[:-len(".gcode.3mf")] if first.name.lower().endswith(".gcode.3mf") else first.stem

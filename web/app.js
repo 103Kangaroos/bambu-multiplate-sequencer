@@ -10,6 +10,8 @@ const S = {
   preview: null,     // last /api/preview result
   error: null,
   built: null,
+  filaments: {},     // filament slot -> chosen profile name (missing = as sliced)
+  profiles: {},      // printer + nozzle -> profiles Bambu Studio offers for it
 };
 let nextId = 1;
 const $ = (id) => document.getElementById(id);
@@ -125,6 +127,7 @@ function render() {
   renderFiles();
   renderQueue();
   renderPreview();
+  renderFilaments();
   renderMessages();
   renderTotals();
 }
@@ -262,6 +265,42 @@ function renderPreview() {
     </div>`;
 }
 
+// one picker per filament slot used by the job; the choice applies to every plate
+const printerKey = (p) => `${p.printer}|${p.nozzle}`;
+async function loadProfiles(p) {
+  const key = printerKey(p);
+  if (S.profiles[key]) return;
+  S.profiles[key] = { loading: true, list: [] };
+  const r = await api(`/api/filaments?uid=${p.uid}`).catch((e) => ({ ok: false, error: String(e) }));
+  S.profiles[key] = { list: r.filaments || [] };
+  if (!r.ok) message("err", `Could not read the filament profiles: ${r.error}`);
+  renderFilaments();
+}
+function renderFilaments() {
+  const plates = S.entries.filter((e) => e.included).map((e) => S.plates[e.uid]);
+  const slots = {};
+  for (const p of plates) for (const f of p.filaments) (slots[f.slot] ||= []).push(f);
+  const ids = Object.keys(slots).filter((s) => s !== "undefined").sort((a, b) => a - b);
+  $("filament-panel").hidden = !ids.length;
+  if (!ids.length) return;
+  loadProfiles(plates[0]);
+  const prof = S.profiles[printerKey(plates[0])];
+  const opt = (f, sel) => `<option value="${esc(f.name)}" ${f.name === sel ? "selected" : ""}>${esc(f.name)} (${esc(f.type)})</option>`;
+  const html = ids.map((s) => {
+    const sliced = [...new Set(slots[s].map((f) => f.profile || f.type))], sel = S.filaments[s] || "";
+    const missing = sel && !prof.loading && !prof.list.some((f) => f.name === sel);
+    return `<div class="filrow"><span class="swatch" style="background:${esc(slots[s][0].color)}"></span><b>Filament ${esc(s)}</b>
+      <span class="muted">sliced with ${esc(sliced.join(", "))}</span>
+      <select data-slot="${esc(s)}" aria-label="Profile for filament ${esc(s)}">
+        <option value="">${prof.loading ? "Reading profiles…" : "Keep as sliced"}</option>
+        ${missing ? `<option value="${esc(sel)}" selected>${esc(sel)} (not found)</option>` : ""}
+        <optgroup label="Your profiles">${prof.list.filter((f) => f.user).map((f) => opt(f, sel)).join("")}</optgroup>
+        <optgroup label="Bambu Studio profiles">${prof.list.filter((f) => !f.user).map((f) => opt(f, sel)).join("")}</optgroup>
+      </select></div>`;
+  }).join("");
+  if ($("filaments").dataset.html !== html) { $("filaments").innerHTML = html; $("filaments").dataset.html = html; }
+}
+
 function message(kind, text) {
   const m = document.createElement("div");
   m.className = `msg ${kind}`; m.textContent = text;
@@ -292,7 +331,7 @@ let timer = null;
 function changed() {
   try {  // survive a page reload (the server keeps the files while it runs)
     sessionStorage.setItem("multiplate", JSON.stringify({ plates: S.plates, files: S.files, entries: S.entries,
-      selected: S.selected, nextId, outName: $("out-name").value }));
+      selected: S.selected, filaments: S.filaments, nextId, outName: $("out-name").value }));
   } catch (e) { /* storage full or blocked: nothing to do */ }
   render();
   clearTimeout(timer);
@@ -303,7 +342,7 @@ function job() {
   return {
     entries: S.entries.map((e) => ({ uid: e.uid, copy: (counts[e.uid] = (counts[e.uid] || 0) + 1),
       included: e.included, gap_after: e.gap_after, obj_gaps: e.obj_gaps })),
-    options: S.options,
+    options: S.options, filaments: S.filaments,
   };
 }
 async function check() {
@@ -321,7 +360,7 @@ async function build() {
   if (!r.ok) { S.error = r.error; render(); return; }
   S.preview = r;
   $("built").innerHTML = `<div class="msg ok">Built ${r.plates} plates with ${r.pauses} pauses and ${r.waits} timed waits.
-      Open the .gcode.3mf in Bambu Studio and print <b>plate 1</b>, or put the .gcode on the SD card.</div>` +
+      Open the .gcode.3mf in Bambu Studio and print <b>plate 1</b>. The plain .gcode is only for the SD card: Bambu Studio cannot send it (it shows 0 g of filament).</div>` +
     r.files.map((f) => `<div class="file"><span class="path">${esc(f)}</span>
       <a class="btn small" href="/api/download?f=${encodeURIComponent(f)}&t=${window.TOKEN}">Download</a>
       ${/\.3mf$/i.test(f) ? `<button class="btn small" data-open="${esc(f)}">Open in Bambu Studio</button>` : ""}
@@ -377,6 +416,12 @@ $("queue").addEventListener("change", (ev) => {
   if (t.dataset.s) g.seconds = Math.max(1, parseInt(t.value || "1", 10));
   changed();
 });
+$("filaments").addEventListener("change", (ev) => {
+  const slot = ev.target.dataset.slot;
+  if (!slot) return;
+  if (ev.target.value) S.filaments[slot] = ev.target.value; else delete S.filaments[slot];
+  changed();
+});
 $("files").addEventListener("click", (ev) => {
   const chip = ev.target.closest("[data-file]");
   const f = chip && S.files.find((x) => x.key === +chip.dataset.file);
@@ -414,12 +459,13 @@ document.addEventListener("drop", (ev) => { if (ev.dataTransfer?.files?.length) 
   try {
     const saved = JSON.parse(sessionStorage.getItem("multiplate") || "null");
     if (saved && saved.entries?.length) {
-      Object.assign(S, { plates: saved.plates, files: saved.files, entries: saved.entries, selected: saved.selected });
+      Object.assign(S, { plates: saved.plates, files: saved.files, entries: saved.entries, selected: saved.selected,
+        filaments: saved.filaments || {} });
       nextId = saved.nextId || nextId;
       $("out-name").value = saved.outName || "";
       const r = await api("/api/preview", job());
       if (!r.ok && /no longer loaded/.test(r.error)) {   // the server was restarted: start clean
-        Object.assign(S, { plates: {}, files: [], entries: [], selected: null });
+        Object.assign(S, { plates: {}, files: [], entries: [], selected: null, filaments: {} });
         sessionStorage.removeItem("multiplate");
         message("warn", "The program was restarted, so the list was cleared. Add the files again.");
       }

@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import multiplate as mp
+import multiplate_filaments as mf
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
@@ -90,6 +91,12 @@ def options_from(d: dict) -> mp.Options:
 
 
 # ----------------------------------------------------------------------------- plates
+def sliced_profile(p: mp.Plate, slot: str | None) -> str:
+    names = [n.strip('"') for n in p.config.get("filament_settings_id", "").split(";")]
+    i = int(slot or 1) - 1
+    return names[i] if i < len(names) else ""
+
+
 def plate_info(uid: str, p: mp.Plate) -> dict:
     names = dict(p.objects)
     x0, y0, x1, y1 = mp.printable_area(p.config)
@@ -99,7 +106,8 @@ def plate_info(uid: str, p: mp.Plate) -> dict:
         "nozzle": p.config.get("nozzle_diameter", "").split(",")[0],
         "minutes": round(p.prediction / 60, 1), "weight": p.weight,
         "nozzle_temp": p.start_nozzle_temp, "bed_temp": p.start_bed_temp,
-        "filaments": [{"type": f.get("type"), "color": f.get("color"), "g": f.get("used_g")} for f in p.filaments],
+        "filaments": [{"slot": f.get("id"), "id": f.get("tray_info_idx"), "profile": sliced_profile(p, f.get("id")),
+                       "type": f.get("type"), "color": f.get("color"), "g": f.get("used_g")} for f in p.filaments],
         "objects": [{"id": oid, "name": names.get(oid, f"object {oid}"), "bbox": p.footprints[oid]}
                     for oid in p.object_order],
         "gaps": [{"from": b.obj_from, "to": b.obj_to} for b in p.boundaries],
@@ -148,7 +156,10 @@ def make_job(body: dict) -> mp.Job:
                 ogaps[(i, k)] = mp.Gap.from_json(g)
             if i < len(entries) - 1:
                 pgaps.append(mp.Gap.from_json(e.get("gap_after") or {}))
-    return mp.Job(plates, pgaps, ogaps, options_from(body.get("options", {})))
+    used = {f.get("id") for p in plates for f in p.filaments}
+    chosen = {int(slot): mp.pick_filament(name, plates[0])
+              for slot, name in (body.get("filaments") or {}).items() if name and slot in used}
+    return mp.Job(plates, pgaps, ogaps, options_from(body.get("options", {})), chosen)
 
 
 def result_json(job: mp.Job, res: mp.BuildResult) -> dict:
@@ -213,6 +224,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._json(options_json())
+        if path == "/api/filaments":
+            p = PLATES.get(parse_qs(u.query).get("uid", [""])[0])
+            found = mf.available(p.config) if p else []
+            return self._json({"ok": True, "filaments": [
+                {"name": f.name, "id": f.id, "type": f.type, "user": f.user} for f in found]})
         if path.startswith("/api/thumb/"):
             uid = path.rsplit("/", 1)[1]
             p = PLATES.get(uid)
