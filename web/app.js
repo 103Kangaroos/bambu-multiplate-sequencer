@@ -364,11 +364,30 @@ async function build() {
     r.files.map((f) => `<div class="file"><span class="path">${esc(f)}</span>
       <a class="btn small" href="/api/download?f=${encodeURIComponent(f)}&t=${window.TOKEN}">Download</a>
       ${/\.3mf$/i.test(f) ? `<button class="btn small" data-open="${esc(f)}">Open in Bambu Studio</button>` : ""}
-      <button class="btn small" data-folder="${esc(f)}">Show in folder</button></div>`).join("");
+      <button class="btn small" data-folder="${esc(f)}">Show in folder</button>
+      <span class="openmsg" role="status"></span></div>`).join("");
   render();
 }
 
 // ------------------------------------------------------------------ options
+// Bambu Studio needs up to a minute to start: say so, until its window has the file
+async function openStudio(file, say) {
+  say("Starting Bambu Studio…");
+  const r = await api("/api/open", { file });
+  if (!r.ok) return say(r.error, true);
+  const start = Date.now(), secs = () => Math.round((Date.now() - start) / 1000);
+  while (secs() < 180) {
+    const s = await api(`/api/open_state?pid=${r.pid}`);
+    if (!s.ok) return say(s.error, true);
+    if (s.state === "ready") return say("Open in Bambu Studio.");
+    if (s.state === "question") return say("Bambu Studio asks about your custom filament profile: click OK there to load the file.");
+    if (s.state === "closed") return say("Bambu Studio closed before the file was loaded. Try again.", true);
+    say(`Starting Bambu Studio… ${secs()} s (this can take a minute)`);
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+  say("Bambu Studio is still starting. Look for it in the taskbar.", true);
+}
+
 let optTimer = null;
 function readOptions() {
   for (const el of document.querySelectorAll("[data-o]")) {
@@ -433,8 +452,20 @@ $("files").addEventListener("click", (ev) => {
 });
 $("built").addEventListener("click", async (ev) => {
   const t = ev.target;
-  if (t.dataset.open) { const r = await api("/api/open", { file: t.dataset.open }); if (!r.ok) message("err", r.error); }
-  if (t.dataset.folder) { const r = await api("/api/open", { file: t.dataset.folder, how: "folder" }); if (!r.ok) message("err", r.error); }
+  if (!t.dataset.open && !t.dataset.folder) return;
+  const out = t.closest(".file").querySelector(".openmsg");
+  const say = (text, err) => { out.textContent = text; out.classList.toggle("err", !!err); };
+  t.disabled = true;
+  try {
+    if (t.dataset.open) await openStudio(t.dataset.open, say);
+    else {
+      const r = await api("/api/open", { file: t.dataset.folder, how: "folder" });
+      say(r.ok ? "Folder opened (it may be behind this window)." : r.error, !r.ok);
+    }
+  } catch (e) {
+    say("No answer from the program. Is its window still open? Start it again, then reload this page.", true);
+  }
+  t.disabled = false;
 });
 $("file-input").addEventListener("change", (ev) => { addFiles([...ev.target.files]); ev.target.value = ""; });
 $("build-btn").addEventListener("click", build);

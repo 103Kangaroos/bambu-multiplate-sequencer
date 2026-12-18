@@ -38,6 +38,7 @@ UPLOADS = Path(tempfile.mkdtemp(prefix="multiplate_web_"))
 LOCK = threading.Lock()
 PLATES: dict[str, mp.Plate] = {}           # uid -> loaded plate (copy 1)
 WRITTEN: set[str] = set()                  # files this server wrote (the only ones it will open/serve)
+LAUNCHED: dict[int, subprocess.Popen] = {}  # Bambu Studio windows opened from here, by process id
 _next = [0]
 
 
@@ -177,6 +178,67 @@ def safe_name(name: str) -> str:
     return name + ".gcode.3mf"
 
 
+# ----------------------------------------------------------------------------- opening Bambu Studio
+def studio_windows(pid: int) -> list[tuple[int, str]]:
+    """Visible windows of a process, topmost first: (handle, title)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u.EnumWindows.argtypes = [proc, wintypes.LPARAM]
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    found = []
+
+    def each(h, _):
+        owner = wintypes.DWORD()
+        u.GetWindowThreadProcessId(h, ctypes.byref(owner))
+        if owner.value == pid and u.IsWindowVisible(h):
+            buf = ctypes.create_unicode_buffer(300)
+            u.GetWindowTextW(h, buf, 300)
+            found.append((h, buf.value))
+        return True
+    u.EnumWindows(proc(each), 0)
+    return found
+
+
+def raise_window(handle: int):
+    """Put a window on top. Windows does not let a background program take the focus, so it would stay behind the
+    browser; making it topmost for a moment is allowed and leaves it in front."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+    u.SetForegroundWindow.argtypes = [wintypes.HWND]
+    if u.IsIconic(handle):
+        u.ShowWindow(handle, 9)                          # SW_RESTORE
+    for after in (-1, -2):                               # HWND_TOPMOST, then HWND_NOTOPMOST
+        u.SetWindowPos(handle, after, 0, 0, 0, 0, 0x13)  # keep size and position, do not activate
+    u.SetForegroundWindow(handle)
+
+
+def open_state(pid: int) -> str:
+    """'starting', 'ready' (file loaded), 'question' (Bambu Studio shows its custom profile notice) or 'closed'."""
+    p = LAUNCHED.get(pid)
+    if p is None or p.poll() is not None:
+        return "closed"
+    if os.name != "nt":
+        return "ready"
+    state, handle = "starting", None
+    for h, title in studio_windows(pid):
+        if title == "Customized Preset":
+            state, handle = "question", h
+            break
+        if title.endswith(" - BambuStudio") and title.strip("* ") != "- BambuStudio":
+            state, handle = "ready", h
+    if handle:
+        raise_window(handle)
+    return state
+
+
 # ----------------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     server_version = "multiplate"
@@ -224,6 +286,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._json(options_json())
+        if path == "/api/open_state":
+            pid = parse_qs(u.query).get("pid", ["0"])[0]
+            return self._json({"ok": True, "state": open_state(int(pid) if pid.isdigit() else 0)})
         if path == "/api/filaments":
             p = PLATES.get(parse_qs(u.query).get("uid", [""])[0])
             found = mf.available(p.config) if p else []
@@ -292,7 +357,9 @@ class Handler(BaseHTTPRequestHandler):
                     exe = mp.find_bambu_studio()
                     if not exe:
                         raise mp.MergeError("Bambu Studio was not found.")
-                    subprocess.Popen([str(exe), f])
+                    p = subprocess.Popen([str(exe), f])
+                    LAUNCHED[p.pid] = p
+                    return self._json({"ok": True, "pid": p.pid})
                 return self._json({"ok": True})
             return self._json({"ok": False, "error": "unknown call"}, 404)
         except mp.MergeError as e:
