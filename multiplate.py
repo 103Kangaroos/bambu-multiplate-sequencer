@@ -36,8 +36,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import multiplate_filaments as mf
+import rib_overlap
 
 # --------------------------------------------------------------------------
 # G-code markers written by Bambu Studio (verified on BambuStudio 02.09)
@@ -137,6 +139,12 @@ _OLD_PLATE_GAP_TEMPLATES = (
 # the same two lines Bambu Studio writes for "Add pause" on a layer
 PAUSE_LINE = "; PAUSE_PRINTING\nM400 U1"
 
+# Rib overlap (vase / single-wall prints): asked for by a tag in Bambu Studio's process notes, which it copies into the
+# sliced G-code, e.g. "rib_overlap=20" = the lines of a rib run 20 % of the line width into each other (0 = just touch).
+_RIB_TAG = re.compile(r"\brib_overlap\s*=\s*(\d+(?:\.\d+)?)", re.I)
+RIB_MARK = "; rib_overlap:"      # header line of G-code that already has it
+RIB_MAX = 80
+
 
 class MergeError(Exception):
     """A problem that stops the job. The message says what to do about it."""
@@ -205,6 +213,23 @@ class Plate:
     copy_no: int = 1                  # 2, 3 ... for extra copies of the same plate in one job
     footprints: dict[str, list[float]] = field(default_factory=dict)  # object id -> xmin, ymin, xmax, ymax
     object_order: list[str] = field(default_factory=list)            # object ids in the order printed
+    rib_overlap: float | None = None  # % asked for in the process notes (None = no tag, or already applied)
+    rib_cache: dict = field(default_factory=dict)   # % -> (G-code lines, rib lines joined); shared between copies
+
+    def with_ribs(self, pct: float) -> tuple["Plate", int]:
+        """This plate with its rib lines moved together, and how many rib joins were found. Line numbers do not change."""
+        if pct not in self.rib_cache:
+            o = SimpleNamespace(**{**rib_overlap.DEFAULTS, "overlap": pct, "tip": pct, "legs": pct})
+            text, joins, changed, _, _ = rib_overlap.process("\n".join(self.lines), o)
+            lines = text.split("\n")
+            if changed:
+                lines.pop(next(i for i, ln in enumerate(lines) if ln.startswith(RIB_MARK)))
+            if len(lines) != len(self.lines):
+                raise MergeError(f"Internal: rib overlap changed the number of G-code lines of {self.label}.")
+            self.rib_cache[pct] = lines, sum(j[2] in ("legs", "tip") for j in joins)
+        c = copy.copy(self)
+        c.lines, n = self.rib_cache[pct]
+        return c, n
 
     def make_copy(self, copy_no: int) -> "Plate":
         """Another print of this plate (shares the G-code, which is only read)."""
@@ -345,6 +370,14 @@ def fnum(v: float) -> str:
     return s if s not in ("-0", "") else "0"
 
 
+def rib_tag(lines: list[str], cfg: dict[str, str]) -> float | None:
+    """The rib overlap asked for in the process notes, unless this G-code already has it."""
+    if any(ln.startswith(RIB_MARK) for ln in lines[:400]):
+        return None
+    m = _RIB_TAG.search(cfg.get("process_notes", ""))
+    return min(float(m.group(1)), RIB_MAX) if m else None
+
+
 class _Strict(dict):
     def __missing__(self, key):
         raise MergeError(f"G-code template uses an unknown placeholder {{{key}}}. "
@@ -421,6 +454,9 @@ def find_bambu_studio() -> Path | None:
     return Path(w) if w else None
 
 
+SLICE_WARNING = "Bambu Studio warns: "
+
+
 def slice_with_bambu_studio(src: Path, log=log_default) -> Path:
     exe = find_bambu_studio()
     if not exe:
@@ -430,7 +466,9 @@ def slice_with_bambu_studio(src: Path, log=log_default) -> Path:
     out_name = src.stem.replace(".gcode", "") + ".gcode.3mf"
     log(f"Slicing {src.name} with Bambu Studio (all plates)...")
     cmd = [str(exe), "--slice", "0", "--outputdir", str(out_dir), "--export-3mf", out_name, str(src)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    # no console window; subprocess.run ends the slicer itself if it ever hangs
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     result = {}
     rj = out_dir / "result.json"
     if rj.is_file():
@@ -440,6 +478,9 @@ def slice_with_bambu_studio(src: Path, log=log_default) -> Path:
         raise MergeError(f"Bambu Studio could not slice {src.name}: "
                          f"{result.get('error_string') or proc.stderr.strip() or 'exit code ' + str(proc.returncode)}")
     log(f"  sliced -> {out}")
+    for pl in result.get("sliced_plates") or []:
+        if pl.get("warning_message"):
+            log(f"{SLICE_WARNING}{pl['warning_message']}")
     return out
 
 
@@ -620,7 +661,8 @@ def parse_plate(src: Path, index: int, gcode: str, info: ET.Element | None, name
         filaments=[dict(f.attrib) for f in info.findall("filament")] if info is not None else [],
         slice_plate_xml=info, plate_json=plate_json, images=images, layers=layers,
         start_bed_temp=bed, start_nozzle_temp=nozzle, start_tool=tool, start_load_block=load_block,
-        start_ztrim=ztrim, purge_block=purge_block, footprints=footprints, object_order=order)
+        start_ztrim=ztrim, purge_block=purge_block, footprints=footprints, object_order=order,
+        rib_overlap=rib_tag(lines, cfg))
 
 
 def load_3mf(path: str | Path, log=log_default, allow_slicing: bool = True) -> list[Plate]:
@@ -669,6 +711,7 @@ class Job:
     object_gaps: dict[tuple[int, int], Gap]    # (plate position, boundary number) -> Gap
     options: Options = field(default_factory=Options)
     filaments: dict[int, mf.Filament] = field(default_factory=dict)   # slot (1, 2 ...) -> profile to label it with
+    ribs: dict[int, float] = field(default_factory=dict)              # plate position -> rib overlap %
 
 
 @dataclass
@@ -739,12 +782,24 @@ def filament_warnings(job: Job) -> list[str]:
     return out
 
 
-def build(job: Job, log=log_default) -> BuildResult:
-    plates, opts = job.plates, job.options
+def build(job: Job, log=log_default, apply_ribs: bool = True) -> BuildResult:
+    """apply_ribs=False: quick check, the rib overlap is listed but not worked out."""
+    plates, opts = list(job.plates), job.options
     if len(job.plate_gaps) != len(plates) - 1:
         raise MergeError("Internal: plate gap count does not match plates.")
     warnings = validate(plates) + filament_warnings(job)
     n = len(plates)
+    summary = []
+    for i, pct in sorted(job.ribs.items()):
+        if not 0 <= pct <= RIB_MAX:
+            raise MergeError(f"Rib overlap of plate {i + 1} must be between 0 and {RIB_MAX} %.")
+        found = ""
+        if apply_ribs:
+            plates[i], joins = plates[i].with_ribs(pct)
+            found = f", {joins} rib joins"
+            if not joins:
+                warnings.append(f"Plate {i + 1}: no rib lines were found, so the {pct:g} % rib overlap changed nothing.")
+        summary.append(f"plate {i + 1}: rib overlap {pct:g} %{found}")
     p0 = plates[0]
 
     # remaining-time bookkeeping (minutes) so the printer shows one progress bar for the whole job
@@ -760,7 +815,6 @@ def build(job: Job, log=log_default) -> BuildResult:
     out: list[str] = []
     trk = Tracker()
     pauses = waits = 0
-    summary = []
 
     def emit(line: str):
         out.append(line)
@@ -869,6 +923,8 @@ def build(job: Job, log=log_default) -> BuildResult:
             out.append(f"; MULTIPLATE: {n} plates joined into one job, start G-code once, end G-code once")
             for k, p in enumerate(plates):
                 out.append(f";   {k + 1}. {p.label}")
+            if job.ribs:
+                out.append(RIB_MARK + " " + ", ".join(f"plate {k + 1} {v:g}%" for k, v in sorted(job.ribs.items())))
 
     for i, p in enumerate(plates):
         ofs_after = sum(incl_r[i + 1:])
@@ -1225,6 +1281,8 @@ def main(argv=None):
     ap.add_argument("--purge-shift", type=float, default=2.5, help="move each new purge line this far (mm)")
     ap.add_argument("--filament", action="append", default=[], metavar="[SLOT=]PROFILE",
                     help="label a filament slot with this Bambu Studio profile (default slot 1; repeatable)")
+    ap.add_argument("--rib-overlap", default="file", help="file (default: the rib_overlap=N tag in the process notes) | "
+                    "off | a %% of the line width for every plate")
     ap.add_argument("--no-gcode", action="store_true", help="do not write the plain .gcode")
     a = ap.parse_args(argv)
 
@@ -1248,6 +1306,9 @@ def main(argv=None):
         pg, og = _parse_gap(a.plate_gap), _parse_gap(a.object_gap)
         job = Job(plates, [copy.copy(pg) for _ in plates[1:]],
                   {(i, k): copy.copy(og) for i, p in enumerate(plates) for k in range(len(p.boundaries))}, opts)
+        if a.rib_overlap != "off":
+            job.ribs = {i: p.rib_overlap if a.rib_overlap == "file" else float(a.rib_overlap)
+                        for i, p in enumerate(plates) if a.rib_overlap != "file" or p.rib_overlap is not None}
         for spec in a.filament:
             m = re.fullmatch(r"(?:(\d+)=)?(.+)", spec)
             job.filaments[int(m.group(1) or 1)] = pick_filament(m.group(2), plates[0])

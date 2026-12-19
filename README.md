@@ -30,6 +30,10 @@ py multiplate_web.py
 or double-click `Start Multiplate.bat`. The UI shows each plate's thumbnail, a bed preview with part outlines,
 print order, purge lines and park positions, and lets you set what happens between plates and objects.
 
+While it runs, the browser UI watches your Downloads folder for files saved by the *Make a 3MF* page of the slice viewer,
+slices them in the background (no Bambu Studio window) and adds them to the list. Other 3MF files are left alone, and the
+tick box under the list turns it off.
+
 Classic Tk window: `Start Multiplate (classic window).bat`.
 
 Command line:
@@ -38,6 +42,13 @@ Command line:
 py multiplate.py input.gcode.3mf -o output.gcode.3mf --copies 2 --object-gap pause
 py multiplate.py --help
 ```
+
+## Rib overlap (vase and single-wall prints)
+
+Bambu Studio leaves the two lines of a slit-fed rib slightly apart. Put `rib_overlap=20` in the process notes
+(Process > Others > Notes) before slicing and this tool moves those lines together while it joins the plates: 20 % of
+the line width here, 0 = the lines just touch. The value can be changed per plate in the UI, or with
+`--rib-overlap off|file|N`. `rib_overlap.py` also runs on its own (`py rib_overlap.py --help`).
 
 ## Notes
 

@@ -18,8 +18,10 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import traceback
 import webbrowser
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -114,7 +116,7 @@ def plate_info(uid: str, p: mp.Plate) -> dict:
         "gaps": [{"from": b.obj_from, "to": b.obj_to} for b in p.boundaries],
         "bed": [x0, y0, x1, y1], "height": mp.first_float(p.config.get("printable_height"), 250),
         "park": mp.auto_park(p.config), "has_thumb": "plate_{n}.png" in p.images,
-        "has_purge": bool(p.purge_block),
+        "has_purge": bool(p.purge_block), "rib_overlap": p.rib_overlap, "ribs": True,
     }
 
 
@@ -126,10 +128,10 @@ def load_upload(name: str, data: bytes) -> list[dict]:
     return load_path(path)
 
 
-def load_path(path: Path) -> list[dict]:
+def load_path(path: Path, log=mp.log_default) -> list[dict]:
     if path.suffix.lower() != ".3mf" or not path.is_file():
         raise mp.MergeError(f"{path} is not a 3MF file on this computer.")
-    plates = mp.load_3mf(path)
+    plates = mp.load_3mf(path, log)
     out = []
     with LOCK:
         for p in plates:
@@ -140,11 +142,95 @@ def load_path(path: Path) -> list[dict]:
     return out
 
 
+# ----------------------------------------------------------------------------- files from Make a 3MF
+class Inbox:
+    """Watches Downloads for 3MF files saved by the slice viewer's Make a 3MF page, slices them in the background
+    (Bambu Studio's command line, no window) and hands them to the page."""
+    FOLDER = DEFAULT_OUT
+    MARK = b"Made with Make a 3MF"     # the page writes this as the project description
+    GRACE = 600                        # also take files saved up to this many seconds before the program started
+
+    def __init__(self):
+        self.on = bool(load_settings().get("watch", True))
+        self.since = time.time() - self.GRACE
+        self.seen: dict[tuple, bool] = {}
+        self.sizes: dict[Path, tuple] = {}
+        self.ready: list[dict] = []        # the latest version of each file, numbered: every page gets them all
+        self.count = 0
+        self.working = ""
+        self.url = ""                      # the page, opened again if a file arrives and no page is there
+        self.asked = time.time()           # when a page last asked for files
+
+    def is_ours(self, path: Path) -> bool:
+        with zipfile.ZipFile(path) as z:
+            with z.open("3D/3dmodel.model") as f:
+                return self.MARK in f.read(8192)
+
+    def scan(self):
+        new = []
+        for path in self.FOLDER.glob("*.3mf"):
+            if path.name.lower().endswith(".gcode.3mf"):
+                continue
+            st = path.stat()
+            key = (path, st.st_mtime_ns, st.st_size)
+            if st.st_mtime < self.since or key in self.seen:
+                continue
+            if self.sizes.get(path) != key:      # still being written: look again next time
+                self.sizes[path] = key
+                continue
+            self.seen[key] = True
+            try:
+                if self.is_ours(path):
+                    new.append((st.st_mtime, path))
+            except (OSError, KeyError, zipfile.BadZipFile):
+                pass
+        for _, path in sorted(new):
+            self.take(path)
+
+    def take(self, path: Path):
+        self.working = path.name
+        if self.url and time.time() - self.asked > 90:   # a page in the background still asks once a minute
+            self.asked = time.time()
+            webbrowser.open(self.url)
+        item, notes = {"name": path.name}, []
+        try:
+            item["plates"] = load_path(path, notes.append)
+            item["warnings"] = [n for n in notes if n.startswith(mp.SLICE_WARNING)]
+        except mp.MergeError as e:
+            item["error"] = str(e)
+        except Exception as e:
+            traceback.print_exc()
+            item["error"] = f"{type(e).__name__}: {e}"
+        with LOCK:
+            self.count += 1
+            item["n"] = self.count
+            self.ready = [i for i in self.ready if i["name"] != item["name"]] + [item]
+        self.working = ""
+
+    def collect(self, after: int) -> dict:
+        self.asked = time.time()
+        with LOCK:
+            items = [i for i in self.ready if i["n"] > after]
+        return {"ok": True, "on": self.on, "working": self.working, "items": items}
+
+    def run(self):
+        while True:
+            time.sleep(1.5)
+            try:
+                if self.on:
+                    self.scan()
+            except OSError:
+                pass          # a file vanished or is locked: next round
+
+
+INBOX = Inbox()
+
+
 def make_job(body: dict) -> mp.Job:
     entries = [e for e in body.get("entries", []) if e.get("included", True)]
     if not entries:
         raise mp.MergeError("No plates are switched on.")
-    plates, pgaps, ogaps = [], [], {}
+    plates, pgaps, ogaps, ribs = [], [], {}, {}
     with LOCK:
         for i, e in enumerate(entries):
             base = PLATES.get(str(e["uid"]))
@@ -153,6 +239,11 @@ def make_job(body: dict) -> mp.Job:
                                     "Remove it and add its file again.")
             p = base.make_copy(int(e.get("copy", 1)))
             plates.append(p)
+            if e.get("rib") not in (None, ""):
+                try:
+                    ribs[i] = float(e["rib"])
+                except (TypeError, ValueError):
+                    raise mp.MergeError(f"The rib overlap of plate {i + 1} must be a number (got '{e['rib']}').")
             for k, g in enumerate(e.get("obj_gaps", [])[:len(p.boundaries)]):
                 ogaps[(i, k)] = mp.Gap.from_json(g)
             if i < len(entries) - 1:
@@ -160,7 +251,7 @@ def make_job(body: dict) -> mp.Job:
     used = {f.get("id") for p in plates for f in p.filaments}
     chosen = {int(slot): mp.pick_filament(name, plates[0])
               for slot, name in (body.get("filaments") or {}).items() if name and slot in used}
-    return mp.Job(plates, pgaps, ogaps, options_from(body.get("options", {})), chosen)
+    return mp.Job(plates, pgaps, ogaps, options_from(body.get("options", {})), chosen, ribs)
 
 
 def result_json(job: mp.Job, res: mp.BuildResult) -> dict:
@@ -286,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/options":
             return self._json(options_json())
+        if path == "/api/inbox":
+            return self._json(INBOX.collect(int(parse_qs(u.query).get("after", ["0"])[0])))
         if path == "/api/open_state":
             pid = parse_qs(u.query).get("pid", ["0"])[0]
             return self._json({"ok": True, "state": open_state(int(pid) if pid.isdigit() else 0)})
@@ -331,9 +424,17 @@ class Handler(BaseHTTPRequestHandler):
                 s["default_wait"] = int(body.get("default_wait", s.get("default_wait", 60)))
                 save_settings(s)
                 return self._json({"ok": True})
+            if path == "/api/watch":
+                if body.get("on") and not INBOX.on:
+                    INBOX.since = time.time()         # not the files saved while it was off
+                INBOX.on = bool(body.get("on"))
+                s = load_settings()
+                s["watch"] = INBOX.on
+                save_settings(s)
+                return self._json({"ok": True})
             if path == "/api/preview":
                 job = make_job(body)
-                return self._json(result_json(job, mp.build(job)))
+                return self._json(result_json(job, mp.build(job, apply_ribs=False)))
             if path == "/api/build":
                 job = make_job(body)
                 res = mp.build(job)
@@ -397,7 +498,9 @@ def main():
         raise SystemExit("No free port found.")
     url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Bambu Multi-Plate Sequencer running at {url}  (close this window to stop)", flush=True)
+    threading.Thread(target=INBOX.run, daemon=True).start()
     if not a.no_browser:
+        INBOX.url = url
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
         srv.serve_forever()

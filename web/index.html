@@ -27,6 +27,10 @@
     <div class="drop" id="drop">
       <div class="drop-title">Drop .gcode.3mf or project .3mf files here</div>
       <div class="drop-sub">Sliced files are used as they are. Project files are sliced with Bambu Studio first (all plates).</div>
+      <div class="inbox" id="inbox" hidden>
+        <label class="check"><input type="checkbox" id="watch"> Pick up files saved from Make a 3MF, and slice them here</label>
+        <span id="inbox-state" role="status"></span>
+      </div>
       <form class="pathform" id="path-form">
         <input id="path-input" placeholder="…or paste a file path, e.g. C:\Users\you\Downloads\part.gcode.3mf">
         <button class="btn small" type="submit">Add</button>

@@ -41,6 +41,7 @@ function newEntry(uid, like) {
   return {
     id: nextId++, uid, included: true,
     gap_after: like ? { ...like.gap_after } : { mode: "pause", seconds: w },
+    rib: like ? like.rib : p.rib_overlap ?? "",   // rib overlap %, "" = off
     obj_gaps: like ? like.obj_gaps.map((g) => ({ ...g })) : p.gaps.map(() => ({ mode: "pause", seconds: w })),
   };
 }
@@ -122,6 +123,33 @@ async function addPath(path) {
   changed();
 }
 
+// Files the program found in Downloads (saved by Make a 3MF) and sliced by itself
+// The number of the last file this tab took, kept with the token: a restarted program counts from 1 again
+function inboxSeen(n) {
+  if (n) sessionStorage.setItem("multiplate-inbox", JSON.stringify([window.TOKEN, n]));
+  const [token, seen] = JSON.parse(sessionStorage.getItem("multiplate-inbox") || "[]");
+  return token === window.TOKEN ? seen : 0;
+}
+async function inbox() {
+  const r = await api(`/api/inbox?after=${inboxSeen()}`).catch(() => null);
+  if (r && !r.ok) return;                         // an older program is still running: no inbox
+  if (r) {
+    $("inbox").hidden = false;
+    $("watch").checked = r.on;
+    $("inbox-state").textContent = r.working ? `Slicing ${r.working}…` : "";
+    for (const f of r.items) {
+      inboxSeen(f.n);
+      if (f.error) { message("err", `${f.name}: ${f.error}`); continue; }
+      S.files.filter((x) => x.inbox && x.name === f.name).forEach(removeFile);   // saved again: the new one replaces it
+      addLoaded(f.name, f.plates);
+      S.files[S.files.length - 1].inbox = true;
+      for (const w of f.warnings) message("warn", `${f.name}: ${w}`);
+    }
+    if (r.items.some((f) => !f.error)) changed();
+  }
+  setTimeout(inbox, 1500);
+}
+
 // ------------------------------------------------------------------ rendering: queue
 function render() {
   renderFiles();
@@ -184,6 +212,8 @@ function renderQueue() {
           <div class="title">${esc(p.file)} · plate ${p.index}${p.name ? " · " + esc(p.name) : ""}${c > 1 ? `<span class="copy">copy ${c}</span>` : ""}</div>
           <div class="meta">${meta}</div>
           <div class="meta">${fil}</div>
+          ${p.ribs ? `<div class="meta rib"><label title="Vase prints: how far the lines of a rib run into each other. 0 = they just touch, empty = leave as sliced.">Rib overlap
+            <input type="number" min="0" max="80" data-act="rib" value="${esc(e.rib ?? "")}" placeholder="off"> %</label>${p.rib_overlap != null ? ` · file asks for ${p.rib_overlap} %` : ""}</div>` : ""}
         </div>
         <div class="acts">
           <label class="icon" title="Print this plate"><input type="checkbox" data-act="inc" ${e.included ? "checked" : ""}></label>
@@ -341,7 +371,7 @@ function job() {
   const counts = {};
   return {
     entries: S.entries.map((e) => ({ uid: e.uid, copy: (counts[e.uid] = (counts[e.uid] || 0) + 1),
-      included: e.included, gap_after: e.gap_after, obj_gaps: e.obj_gaps })),
+      included: e.included, gap_after: e.gap_after, obj_gaps: e.obj_gaps, rib: e.rib })),
     options: S.options, filaments: S.filaments,
   };
 }
@@ -429,6 +459,7 @@ $("queue").addEventListener("change", (ev) => {
   if (!e) return;
   const t = ev.target;
   if (t.dataset.act === "inc") { e.included = t.checked; return changed(); }
+  if (t.dataset.act === "rib") { e.rib = t.value === "" ? "" : Math.max(0, Math.min(80, +t.value)); return changed(); }
   const gapEl = t.closest(".gap");
   const g = gapEl.classList.contains("obj") ? e.obj_gaps[+gapEl.dataset.k] : e.gap_after;
   if (t.dataset.g) g.mode = t.value;
@@ -479,6 +510,7 @@ $("reset-tpl").addEventListener("click", () => {
   S.options.purge_gcode = "";
   fillOptions(); readOptions();
 });
+$("watch").addEventListener("change", (ev) => api("/api/watch", { on: ev.target.checked }));
 const drop = $("drop");
 ["dragenter", "dragover"].forEach((t) => document.addEventListener(t, (ev) => { ev.preventDefault(); drop.classList.add("over"); }));
 ["dragleave", "drop"].forEach((t) => document.addEventListener(t, (ev) => { ev.preventDefault(); if (t === "drop" || ev.target === document.documentElement) drop.classList.remove("over"); }));
@@ -503,4 +535,5 @@ document.addEventListener("drop", (ev) => { if (ev.dataTransfer?.files?.length) 
     }
   } catch (e) { sessionStorage.removeItem("multiplate"); }
   changed();
+  inbox();
 })();

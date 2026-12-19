@@ -52,6 +52,7 @@ main { display: grid; grid-template-columns: minmax(520px, 1fr) 460px; gap: 20px
 .card .title .copy { color: var(--accent-d); font-weight: 600; margin-left: 6px; }
 .card .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .card .acts { display: flex; align-items: center; gap: 2px; }
+.rib input { width: 58px; font: inherit; padding: 2px 5px; border: 1px solid var(--line); border-radius: 6px; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; border: 1px solid rgba(0,0,0,.2); vertical-align: -1px; margin-right: 3px; }
 
 .gap { display: flex; align-items: center; gap: 10px; margin: 0 0 0 46px; padding: 6px 12px; font-size: 13px; }
@@ -66,6 +67,9 @@ main { display: grid; grid-template-columns: minmax(520px, 1fr) 460px; gap: 20px
 .drop { margin-top: 14px; border: 2px dashed #c9cdd3; border-radius: var(--radius); padding: 26px; text-align: center; color: var(--muted); }
 .drop.over { border-color: var(--accent); background: #effaf3; }
 .drop-title { font-weight: 600; color: var(--text); }
+.inbox { margin-top: 10px; font-size: 13px; }
+.inbox .check { justify-content: center; }
+#inbox-state { color: var(--accent-d); font-weight: 600; }
 .pathform { display: flex; gap: 6px; max-width: 560px; margin: 12px auto 0; }
 .pathform input { flex: 1; font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; }
 
